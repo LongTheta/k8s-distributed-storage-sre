@@ -1,175 +1,135 @@
 # k8s-stateful-sre-lab
 
-A Kubernetes-oriented reference implementation of a **small distributed data path**: a stateful primary database, an asynchronous queue, a stateless API tier, and observability wired the way you would reason about it in production reviews. The point is **failure handling, recovery behavior, SLO thinking, and observability**—not a CRUD tutorial.
+**FastAPI** → **Postgres** (single primary) → **Redis** queue → **worker** writes audit rows back to Postgres. Prometheus hits `/metrics`; Grafana is optional. There’s a Helm chart.
 
-*If your local clone still uses the folder name `k8s-distributed-storage-sre`, that is fine; rename the GitHub repository to match this title when you publish.*
+Useful for breaking things on purpose: Postgres restart, load, bad readiness, PVC behavior. Not shipping anything.
 
-**In one sentence:** a stateful workload on Kubernetes under **real failure and load conditions**—recovery, SLOs, and observability—without pretending to ship a managed database product.
+(Some checkouts still use the folder name `k8s-distributed-storage-sre`—same repo.)
 
 ---
 
-## Architecture overview
+## What’s running
 
-The control plane is **FastAPI**. Durable state lives in **PostgreSQL** (single primary, `StatefulSet`, PVC, headless `Service`). **Redis** backs a simple queue; a **worker** consumes jobs and writes audit metadata. Prometheus scrapes the API; Grafana can chart request latency, errors, and throughput alongside demo signals such as queue depth and a **simulated replication lag** gauge (queue-driven in this repo so lag-style alerts remain meaningful without operating a full replica fleet in every environment).
+| Piece | Does | K8s |
+|-------|------|-----|
+| API | HTTP, `/health/*`, `/metrics` | Deployment, Service, HPA if you turn it on |
+| Postgres | Holds data | StatefulSet + PVC + headless Service |
+| Redis | Queue | Deployment |
+| Worker | `BRPOP`, audit rows | Deployment |
 
-**Durable path (conceptual):**
+Write path: commit row, `LPUSH` job id, worker `BRPOP` + audit insert. Default chart = one Postgres.
+
+**`db_replication_lag_seconds`** is driven off queue depth, not WAL. Lets you practice lag-style dashboards without standing up a replica. Real HA: swap the signal for `pg_stat_replication` (or your cloud’s metric) and throw away the fake gauge.
 
 ```mermaid
 flowchart LR
-  Clients --> API[FastAPI]
-  API --> PG[(PostgreSQL primary)]
-  API -. async work .-> Q[(Redis)]
+  C[Clients] --> API[FastAPI]
+  API --> PG[(PostgreSQL)]
+  API --> Q[(Redis)]
   Q --> W[Worker]
   W --> PG
-  PG -. optional / simulated .-> R[Replica semantics]
+  API --> M[/metrics/]
 ```
 
-**End-to-end data flow:** writes hit the API, commit to the primary, then enqueue follow-up work. The worker drains the queue and touches the database again for audit-style rows. Metrics and logs are structured for scrape and correlation, not for demo-only dashboards.
+---
 
-**Full stack (including observability and scale-out API):**
+## Why it’s shaped this way
 
-```mermaid
-flowchart TB
-  subgraph Edge
-    C[Clients / load tests]
-  end
-  subgraph Cluster
-    API[API Deployment]
-    HPA[HPA]
-    W[Worker]
-    R[(Redis)]
-    PG[(Postgres StatefulSet + PVC)]
-    HPA --> API
-  end
-  subgraph Observability
-    P[Prometheus]
-    G[Grafana]
-  end
-  C --> API
-  API --> PG
-  API --> R
-  R --> W
-  W --> PG
-  API --> P
-  P --> G
-```
+Postgres is a **StatefulSet** so the pod has a name and a disk that survive restarts. API talks to something like `…-postgres-0.….svc` via the headless service—no pretending five identical replicas sit behind one VIP.
 
-Implementation detail that matters in interviews: **replica lag is simulated** here via backlog-driven metrics. In a real deployment you would derive lag from `pg_stat_replication`, WAL exporters, or managed-service metrics—the **operational questions** (who is behind, how far, under what load) stay the same.
+Kill pod → StatefulSet recreates ordinal 0, PVC usually reattaches. Kill PVC → you’re not debugging Kubernetes anymore.
+
+Scaling the API adds clients to **one** writer. Past a point you’re fighting the DB (pool, locks, I/O), not “needing more API pods.”
+
+[`docs/design-decisions.md`](docs/design-decisions.md), [`docs/stateful-vs-stateless.md`](docs/stateful-vs-stateless.md) go deeper.
 
 ---
 
-## What breaks in stateful systems that does not break in stateless ones
+## Failures we actually poked
 
-Stateless pods are interchangeable: new pod, same image, no **disk story**. Stateful tiers fail on axes that never show up for typical HTTP workers.
+Lab only—scripts + manual `kubectl`, not an incident log.
 
-| Stateless mental model | Stateful reality |
-|------------------------|------------------|
-| Restart clears bad state | Restart triggers **crash recovery**, replay, checkpoint timing—**latency and error spikes** until the engine is consistent again |
-| Scale out = more capacity | Scale out the **writer** only with **replication and failover** design; otherwise you move contention, not remove it |
-| Evict and reschedule freely | A PVC **binds identity and topology**; drains and PDBs interact badly with **single primaries** if you are not deliberate |
-| “Healthy” = process up | **Ready** must mean “can serve correct data”—`pg_isready` vs accepting writes vs replication caught up are different bars |
-| Incidents end when pods run | **RPO/RTO** and backup restore are in scope; data loss windows are a product question, not just a pod count |
+- **Postgres pod deleted:** new `…-0`, volume back, crash recovery. API stays not-ready until Postgres answers.
+- **API:** delete pods, scale to 0, `rollout restart` vs yanking a pod—different mess.
+- **Load:** k6 + Python ramp under `tests/load/`.
+- **Disk / node stuff:** described in docs; no chaos controller in-tree.
 
-What interviewers are really asking: whether you see **data and ordering** as part of the failure domain, not only CPU graphs and pod restarts.
+Split transaction: insert commits, enqueue is separate. API can die in the gap → row exists, job never queued. [`docs/failure-scenarios.md`](docs/failure-scenarios.md). Outbox pattern fixes that for real money.
 
----
-
-## Why stateful systems are hard on Kubernetes
-
-Stateless workloads are easy to reschedule: replace the pod, drain connections, move on. **Stateful** tiers couple **identity**, **storage**, and **ordering** in ways the scheduler does not fully understand.
-
-- **Data survives pods.** A PVC ties you to topology, storage class behavior, and recovery time. Restarting Postgres is not equivalent to restarting a random microservice: crash recovery, checkpointing, and client backoff all show up in your SLIs.
-- **Scale-out is asymmetric.** The API can scale horizontally; the primary database does not “just add replicas” without a replication and failover story. HPA on the API shifts load onto a **shared writer**—eventually pool saturation, lock contention, or I/O limits show up as latency and errors, not as a clean CPU graph.
-- **Async paths create hidden coupling.** A queue decouples throughput at the edge from work completion, but **backlog and lag** become user-visible when secondaries or downstream consumers fall behind. This repo models that tension explicitly (queue depth and simulated lag) so monitoring and alerts have something honest to fire on.
-- **Kubernetes primitives are necessary but not sufficient.** Probes, PDBs, rolling strategies, and graceful termination reduce footguns; they do not replace backup strategy, replication design, or capacity planning for the database tier.
+[`scripts/chaos/`](scripts/chaos/), [`docs/k8s-reliability.md`](docs/k8s-reliability.md), [`docs/runbooks/`](docs/runbooks/).
 
 ---
 
-## SLOs and metrics
+## Metrics and SLOs
 
-SLIs are defined against **HTTP behavior** (non-5xx success, p95 latency, 5xx ratio), scoped so `/metrics` scrapes do not pollute service-level math. Documented objectives include **99.9%** availability (request-based definition), **p95 latency under 500 ms**, and **sub-0.1%** 5xx rate over an agreed window—plus alert rules that distinguish early warning from sustained breach.
+Middleware emits `http_request_duration_seconds` and `http_requests_total`. Queue depth + fake lag gauge for backlog. **`/metrics` scraped but not folded into the same ratios as user paths**—otherwise your denominators are nonsense.
 
-| Concern | Primary signals |
-|--------|------------------|
-| Latency | `http_request_duration_seconds` histogram → p50/p95/p99 |
-| Errors / availability | `http_requests_total` by `status` |
-| Backlog / “lag” story | `storage_queue_depth`, `db_replication_lag_seconds` (demo) |
+Numbers we wrote down: [`docs/slos.md`](docs/slos.md) (~99.9% success-ish, p95 &lt; 500ms, low 5xx). Alerts split “getting bad” vs “already bad”: [`observability/alerts.yml`](observability/alerts.yml).
 
-**References:** [`docs/slos.md`](docs/slos.md) (SLIs, SLOs, error budget framing), [`docs/observability-sre.md`](docs/observability-sre.md), [`observability/alerts.yml`](observability/alerts.yml), Grafana dashboard [`observability/grafana/dashboards/api-golden-signals.json`](observability/grafana/dashboards/api-golden-signals.json).
+Dashboard JSON: [`observability/grafana/dashboards/api-golden-signals.json`](observability/grafana/dashboards/api-golden-signals.json). Rationale on histograms vs averages: [`docs/observability-sre.md`](docs/observability-sre.md).
 
 ---
 
-## Failure scenarios and recovery
+## Load and scaling
 
-Failure is treated as **expected**: the docs and scripts describe what breaks, what Kubernetes does about it, and what consistency guarantees the application actually provides (including the insert-then-enqueue ordering and idempotent audit handling).
+Ramp tests: p95 jumped while 5xx stayed flat for a while. If you only alert on errors you’ll be late.
 
-Representative exercises:
+More API pods ≠ more write capacity on one Postgres. You’ll see pool timeouts and lock pain before CPU pegs.
 
-- **Primary database pod loss:** StatefulSet recreation, PVC reattach, Postgres crash recovery; API readiness fails until the primary accepts connections again.
-- **API pod loss or full API scale-down:** Deployment rescheduling vs intentional zero replicas; impact on write path and queue producers.
-- **Controlled restarts:** `rollout restart` vs chaotic delete—difference between graceful drain and hard failure.
+HPA on the chart needs **metrics-server** on the cluster. Compose won’t simulate that.
 
-**Reference:** [`docs/failure-scenarios.md`](docs/failure-scenarios.md). Automation for injections lives under [`scripts/chaos/`](scripts/chaos/). Reliability-oriented Kubernetes settings (probes, rollout strategy, PDB) are summarized in [`docs/k8s-reliability.md`](docs/k8s-reliability.md).
+[`tests/load/`](tests/load/), [`docs/load-testing.md`](docs/load-testing.md).
 
 ---
 
-## Scaling behavior
+## Debugging
 
-- **API:** Horizontal scaling via `Deployment` and **HPA** (CPU-targeted in the chart). Scaling adds concurrent clients to the **same** primary and shared Redis; expect **latency to rise** and **error budgets to burn** when the database or pool becomes the bottleneck. Metrics-server is a prerequisite in-cluster; local Compose does not replicate HPA.
-- **Worker:** Tunable replica count; queue consumers scale only when work is parallelizable and the database can absorb the write load.
-- **Postgres:** Single replica in the default chart—vertical pressure and connection limits dominate before “add another API pod” fixes the problem.
+Usually: figure out what broke visually (Grafana or `curl`), then `kubectl`, then poke Postgres/Redis/node. Details: [`docs/debugging-scenarios.md`](docs/debugging-scenarios.md).
 
-Load tests (`tests/load/`, [`docs/load-testing.md`](docs/load-testing.md)) are meant to make that **API vs data tier** tension visible in numbers, not to claim linear scale.
+Narrow paths: [latency](docs/runbooks/api-latency-spike.md), [DB pod](docs/runbooks/db-pod-failure.md).
 
 ---
 
-## Key lessons learned
+## Lessons learned
 
-1. **Reliability is a property of the whole path.** Probes and rollouts buy time and reduce blast radius; they do not fix an undersized primary or a missing replication story.
-2. **Backpressure looks like “lag.”** Whether you measure replica lag or queue depth, the SRE-relevant question is how far behind **user-visible** work is allowed to get before policy and paging change.
-3. **SLOs need honest SLIs.** If metrics include scrape traffic or conflate client errors with server outages, your error budget lies to you.
-4. **Automation carries judgment.** Helm and CI encode **how** you deploy; the README and docs encode **why** the knobs exist—together they are what a reviewer actually reads.
+CI: schema apply needed **`psql`** on the runner—worked locally, failed in GitHub until we installed `postgresql-client`. Helm: broken probe YAML didn’t show up until **`helm template`** in CI. Load testing empty `:8080` gives connection refused (looks like a bad script). Forgot **`kind load docker-image`** → `ImagePullBackOff`; spent time blaming the chart.
+
+Load runs: latency moved first; errors caught up later. Fake lag followed the queue, not Postgres CPU—expected, still useful for “backlog hurts” demos. Postgres bounce: readiness dropped; liveness alone would have been noisier.
+
+Prod would want outbox/idempotency, real replication signals, TLS/secrets done right, restore drills, net policy / PSS as applicable. This tree doesn’t do that.
+
+[`docs/lessons-learned.md`](docs/lessons-learned.md).
 
 ---
 
-## Repository map
+## If you extend this
 
-| Path | Role |
+- Real lag signal when you add a replica; drop the gauge hack.
+- Outbox / idempotency if retries matter.
+- Backup + restore against the PVC story (chart has neither).
+- Tighter network + identity if this leaves your laptop.
+
+---
+
+## Repo layout & how to run
+
+| Path | What |
 |------|------|
-| [`app/`](app/) | API, worker, Prometheus metrics, structured logging |
-| [`db/init/`](db/init/) | Schema applied on Postgres init |
-| [`helm/distributed-storage-sre`](helm/distributed-storage-sre) | StatefulSet, Deployments, HPA, Services, PDB |
-| [`observability/`](observability/) | Prometheus, alerts, Grafana provisioning and dashboard JSON |
-| [`tests/`](tests/), [`tests/load/`](tests/load/) | Smoke tests; k6 and Python load scripts |
-| [`scripts/chaos/`](scripts/chaos/) | Pod kill, rollout restart, scale helpers |
-| [`docs/`](docs/) | Architecture, design decisions, SLIs/SLOs, observability, failure playbooks, load testing, k8s reliability, interview Q&A |
-| [`docs/runbooks/`](docs/runbooks/) | DB pod failure, API latency spike |
+| [`app/`](app/) | API + worker + metrics |
+| [`helm/distributed-storage-sre`](helm/distributed-storage-sre) | Helm |
+| [`observability/`](observability/) | Prometheus, alerts, Grafana files |
+| [`docs/`](docs/) | Everything else (SLOs, architecture, debugging, etc.) |
 
----
+**Local:** `docker compose up --build`. API listens on **8080**.
 
-## Running and deploying
+**Observability:** `docker compose -f docker-compose.yml -f observability/docker-compose.observability.yml up -d`
 
-**Local stack:** `docker compose up --build` — API on port 8080, Postgres and Redis as defined in [`docker-compose.yml`](docker-compose.yml).
+**Cluster:** build image, `kind load …` if you use kind, then `helm upgrade --install` from [`helm/distributed-storage-sre`](helm/distributed-storage-sre). CI: [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
-**Observability sidecar stack:** `docker compose -f docker-compose.yml -f observability/docker-compose.observability.yml up -d` — Prometheus scrapes the API via `host.docker.internal`; Grafana loads the datasource and golden-signals dashboard from [`observability/grafana/`](observability/grafana/).
-
-**Kubernetes:** build the image, load it into your cluster if needed (`kind load docker-image`, etc.), then `helm upgrade --install` using [`helm/distributed-storage-sre`](helm/distributed-storage-sre). Post-install notes: `helm get notes`.
-
-**CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs tests, Ruff, Docker build, and `helm template` validation.
-
----
-
-## Development
-
-```bash
-pip install -r requirements-dev.txt
-set DATABASE_URL=postgresql://storage:storage@localhost:5432/storage
-set REDIS_URL=redis://localhost:6379/0
-pytest && ruff check app tests
-```
+**Dev:** `pip install -r requirements-dev.txt`, set `DATABASE_URL` / `REDIS_URL`, run `pytest && ruff check app tests`.
 
 ---
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE).
+MIT — [`LICENSE`](LICENSE).

@@ -16,7 +16,7 @@ Concise talking points with pointers back to the tree. Use as a crib sheet, not 
 
 **Short answer:** **Disk-backed recovery and identity.** Restarts imply crash recovery and client-visible slowness or errors until the engine is consistent. Scheduling and PDB semantics for a **single writer** differ from N identical stateless pods.
 
-**Evidence in repo:** `README.md` (stateful vs stateless table); `docs/failure-scenarios.md`; `docs/k8s-reliability.md`.
+**Evidence in repo:** `README.md` (stateful vs stateless table); [`docs/stateful-vs-stateless.md`](stateful-vs-stateless.md); `docs/failure-scenarios.md`; `docs/k8s-reliability.md`.
 
 ---
 

@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the system boundaries, data flows, and operational surfaces. It assumes familiarity with Kubernetes workload types and with why stateful tiers differ from stateless ones.
+This project explores how stateful distributed systems behave in Kubernetes environments, with a focus on failure modes, recovery, and reliability engineering practices. This document describes the system boundaries, data flows, and operational surfaces. It assumes familiarity with Kubernetes workload types and with why stateful tiers differ from stateless ones.
 
 ## Problem framing
 
@@ -64,3 +64,6 @@ These are **documented gaps**, not oversights—they keep the repo reviewable in
 - `slos.md` — SLIs and SLOs
 - `k8s-reliability.md` — Probe and rollout behavior
 - `failure-scenarios.md` — Injected failures and consistency notes
+- `lessons-learned.md` — What broke in testing, surprises under load, failure-driven changes
+- `debugging-scenarios.md` — Triaging latency, DB slowness, partial outage, restart loops, errors under load
+- `stateful-vs-stateless.md` — Persistence, recovery, startup, ordering, scaling vs StatefulSet
