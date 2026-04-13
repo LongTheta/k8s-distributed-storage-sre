@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "dssre.fullname" . }}-db-init
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "dssre.labels" . | nindent 4 }}
+binaryData: {}
+data:
+  01-schema.sql: |
+{{ .Files.Get "files/01-schema.sql" | indent 4 }}

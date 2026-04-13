@@ -1,0 +1,20 @@
+1. Build and push the application image so Kubernetes can pull it:
+     docker build -t {{ .Values.image.repository }}:{{ .Values.image.tag }} .
+
+   For kind / minikube, load the image into the cluster (example kind):
+     kind load docker-image {{ .Values.image.repository }}:{{ .Values.image.tag }}
+
+2. Install:
+     helm upgrade --install dssre ./helm/distributed-storage-sre \
+       --namespace {{ .Values.namespace }} --create-namespace
+
+3. Port-forward the API:
+     kubectl port-forward -n {{ .Values.namespace }} svc/{{ include "dssre.fullname" . }}-api 8080:80
+
+4. HPA requires metrics-server:
+     kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+   (On kind, you may need to patch metrics-server with --kubelet-insecure-tls.)
+
+5. Observability: see /observability and docs/failure-scenarios.md.
+
+6. Reliability: rolling updates (maxUnavailable: 0 on API/worker/redis), probes, PDB for API—see docs/k8s-reliability.md.

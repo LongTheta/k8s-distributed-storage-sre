@@ -1,0 +1,58 @@
+# Example Prometheus alerting rules aligned with docs/slos.md
+# Exclude /metrics from ratios so scrape traffic does not skew SLOs.
+
+groups:
+  - name: distributed-storage-sre
+    rules:
+      # Early warning: 1% 5xx — investigate before SLO budget is gone.
+      - alert: HighErrorRateWarning
+        expr: |
+          (
+            sum(rate(http_requests_total{status=~"5..",path!="/metrics"}[5m]))
+            /
+            sum(rate(http_requests_total{path!="/metrics"}[5m]))
+          ) > 0.01
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "HTTP 5xx ratio above 1% (early warning)"
+          description: "More than 1% of requests return 5xx over 5m. Tune or page per on-call policy."
+
+      # SLO-aligned: error-rate objective is < 0.1% (see docs/slos.md).
+      - alert: SLOErrorRateBreach
+        expr: |
+          (
+            sum(rate(http_requests_total{status=~"5..",path!="/metrics"}[5m]))
+            /
+            sum(rate(http_requests_total{path!="/metrics"}[5m]))
+          ) > 0.001
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Error-rate SLO breach (> 0.1% 5xx sustained)"
+          description: "5xx ratio exceeds 0.1% for 15m. Review deploys, DB, Redis, and saturation."
+
+      # SLO-aligned: p95 < 500ms (0.5s) on API paths (histogram is in seconds).
+      - alert: SLOLatencyP95Breach
+        expr: |
+          histogram_quantile(0.95,
+            sum(rate(http_request_duration_seconds_bucket{path!="/metrics"}[5m])) by (le)
+          ) > 0.5
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Latency SLO breach (p95 > 500ms)"
+          description: "Check API load, HPA, DB pool, Redis, and downstream timeouts."
+
+      # Demo metric — replace with real replication lag in production.
+      - alert: HighReplicationLag
+        expr: db_replication_lag_seconds > 1.5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Replication lag exceeds 1.5s (demo metric)"
+          description: "Investigate backlog, I/O, or replica health. In prod, confirm against real replication lag."
